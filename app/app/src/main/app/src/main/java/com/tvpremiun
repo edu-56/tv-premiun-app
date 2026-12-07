@@ -1,0 +1,253 @@
+package com.tvpremiun.app
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import android.text.Editable
+import android.text.InputFilter
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.*
+import android.widget.*
+import androidx.appcompat.app.AppCompatActivity
+import androidx.media3.common.MediaItem
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.UUID
+import kotlin.concurrent.thread
+
+class MainActivity : AppCompatActivity() {
+
+    private val baseUrl = "https://premiun1.floot.app"
+    private lateinit var rootContainer: FrameLayout
+    private var exoPlayer: ExoPlayer? = null
+    private var webView: WebView? = null
+    private var customView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var activeCode: String = ""
+    private var daysLeftText: String = ""
+
+    private val blockedHosts = listOf(
+        "doubleclick.net", "googlesyndication.com", "googletagmanager.com",
+        "google-analytics.com", "popads", "propeller", "adsco.re",
+        "acscdn.com", "aclib", "runpop", "adservice.", "/ads/",
+        "histats.com", "sharethis.com", "chatango.com", "aliexpress.com",
+        "shein.com", "2osb.com", "sidewalkboiling.com", "excavatenearbywand.com"
+    )
+
+    data class Channel(
+        val name: String,
+        val group: String,
+        val logo: String,
+        val url: String
+    )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0B0F17"))
+        }
+        setContentView(rootContainer)
+
+        val prefs = getSharedPreferences("tv_premiun_prefs", Context.MODE_PRIVATE)
+        val savedCode = prefs.getString("pin_code", "") ?: ""
+        if (savedCode.isNotEmpty()) {
+            activeCode = savedCode
+            showHomeScreen()
+            verifyPin(savedCode, silent = true)
+        } else {
+            showPinScreen()
+        }
+    }
+
+    private fun getDeviceId(): String {
+        val prefs = getSharedPreferences("tv_premiun_prefs", Context.MODE_PRIVATE)
+        var id = prefs.getString("device_id", null)
+        if (id.isNullOrEmpty()) {
+            val androidId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+            id = if (!androidId.isNullOrEmpty()) androidId else UUID.randomUUID().toString()
+            prefs.edit().putString("device_id", id).apply()
+        }
+        return id
+    }
+
+    private fun roundedBg(colorHex: String, radiusDp: Float = 14f, strokeHex: String? = null): GradientDrawable {
+        val density = resources.displayMetrics.density
+        return GradientDrawable().apply {
+            setColor(Color.parseColor(colorHex))
+            cornerRadius = radiusDp * density
+            if (strokeHex != null) {
+                setStroke((1.5f * density).toInt(), Color.parseColor(strokeHex))
+            }
+        }
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun showPinScreen(errorMsg: String? = null) {
+        releaseMedia()
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        rootContainer.removeAllViews()
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(28), dp(28), dp(28), dp(28))
+        }
+
+        val title = TextView(this).apply {
+            text = "TV PREMIUN"
+            textSize = 28f
+            setTextColor(Color.WHITE)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        }
+
+        val subtitle = TextView(this).apply {
+            text = "Ingresa tu código de acceso de 6 dígitos"
+            textSize = 14f
+            setTextColor(Color.parseColor("#94A3B8"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(24))
+        }
+
+        val input = EditText(this).apply {
+            hint = "000000"
+            setHintTextColor(Color.parseColor("#475569"))
+            setTextColor(Color.WHITE)
+            textSize = 22f
+            gravity = Gravity.CENTER
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(InputFilter.LengthFilter(8))
+            background = roundedBg("#1E293B", 12f, "#334155")
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+
+        val status = TextView(this).apply {
+            text = errorMsg ?: ""
+            textSize = 13f
+            setTextColor(Color.parseColor("#F87171"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+        }
+
+        val btn = Button(this).apply {
+            text = "ACTIVAR CÓDIGO"
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg("#2563EB", 12f)
+            setPadding(dp(20), dp(14), dp(20), dp(14))
+        }
+
+        btn.setOnClickListener {
+            val code = input.text.toString().trim()
+            if (code.isEmpty()) {
+                status.text = "Escribe un código válido"
+                return@setOnClickListener
+            }
+            btn.isEnabled = false
+            status.setTextColor(Color.parseColor("#38BDF8"))
+            status.text = "Verificando código..."
+            verifyPin(code, silent = false) { ok, msg ->
+                btn.isEnabled = true
+                if (ok) {
+                    showHomeScreen()
+                } else {
+                    status.setTextColor(Color.parseColor("#F87171"))
+                    status.text = msg
+                }
+            }
+        }
+
+        box.addView(title)
+        box.addView(subtitle)
+        box.addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        box.addView(status)
+        box.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+        rootContainer.addView(box, lp)
+    }
+
+    private fun verifyPin(code: String, silent: Boolean, callback: ((Boolean, String) -> Unit)? = null) {
+        thread {
+            try {
+                val devId = Uri.encode(getDeviceId())
+                val c = Uri.encode(code)
+                val url = URL("$baseUrl/_api/check?code=$c&deviceId=$devId")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10000
+                    readTimeout = 10000
+                    setRequestProperty("User-Agent", "TVPremiun-Android/1.0")
+                }
+                val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+                val json = JSONObject(body)
+                val valid = json.optBoolean("ok", false) || json.optBoolean("valid", false) || json.optBoolean("active", false)
+                val msg = json.optString("message", json.optString("error", "Código inválido o vencido"))
+                val days = json.optInt("daysLeft", json.optInt("diasRestantes", -1))
+
+                runOnUiThread {
+                    if (valid) {
+                        activeCode = code
+                        daysLeftText = if (days >= 0) "$days días restantes" else "Licencia Activa"
+                        getSharedPreferences("tv_premiun_prefs", Context.MODE_PRIVATE)
+                            .edit().putString("pin_code", code).apply()
+                        callback?.invoke(true, "OK")
+                    } else {
+                        getSharedPreferences("tv_premiun_prefs", Context.MODE_PRIVATE)
+                            .edit().remove("pin_code").apply()
+                        if (silent) showPinScreen(msg) else callback?.invoke(false, msg)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (!silent) callback?.invoke(false, "Error de conexión con el servidor")
+                }
+            }
+        }
+    }
+
+    private fun showHomeScreen() {
+        releaseMedia()
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        rootContainer.removeAllViews()
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+
+        val title = TextView(this).apply {
+            text = "TV PREMIUN"
+            textSize = 30f
+            setTextColor(Color.WHITE)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        }
+
+        val badge = TextView(this).apply {
+            text = "Código: $activeCode  •  ${daysLeftText.ifEmpty { "Activo" }}"
+            textSize = 13f
+            setTextColor(Color.parseColor("#34D399"))
